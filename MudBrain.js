@@ -90,46 +90,67 @@ const messages = [
   { role: 'system', content: systemPrompt },
 ];
 
+const MAX_HISTORY_TURNS = 15;
+
+function trimHistory() {
+  const systemIdx = messages.findIndex(m => m.role === 'system');
+  const system = systemIdx !== -1 ? messages.splice(systemIdx, 1)[0] : null;
+  const turnCount = Math.floor(messages.length / 2);
+  if (turnCount > MAX_HISTORY_TURNS) {
+    const toRemove = (turnCount - MAX_HISTORY_TURNS) * 2;
+    messages.splice(0, toRemove);
+  }
+  if (system) messages.unshift(system);
+}
+
 async function callAI(userInput) {
   messages.push({ role: 'user', content: userInput });
 
-  const response = await withTimeout(
-    fetch(`${config.ApiBaseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${config.ApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: config.Model,
-        messages,
-      }),
-    }),
-    30000,
-  );
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`API error ${response.status}: ${errText}`);
-  }
-
-  const data = await response.json();
-  const text = stripMarkdown(data.choices[0].message.content);
-  messages.push({ role: 'assistant', content: text });
-
-  let parsed;
   try {
-    parsed = JSON.parse(text);
-  } catch {
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      parsed = JSON.parse(jsonMatch[0]);
-    } else {
-      throw new Error('No JSON found in AI response');
-    }
-  }
+    const response = await withTimeout(
+      fetch(`${config.ApiBaseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${config.ApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: config.Model,
+          messages,
+        }),
+      }),
+      120000,
+    );
 
-  return parsed;
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(`API error ${response.status}: ${errText}`);
+    }
+
+    const data = await response.json();
+    const text = stripMarkdown(data.choices[0].message.content);
+    messages.push({ role: 'assistant', content: text });
+    trimHistory();
+
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        parsed = JSON.parse(jsonMatch[0]);
+      } else {
+        throw new Error('No JSON found in AI response');
+      }
+    }
+
+    return parsed;
+  } catch (err) {
+    if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
+      messages.pop();
+    }
+    throw err;
+  }
 }
 
 let client;
@@ -221,7 +242,7 @@ client.on('close', () => {
 });
 
 client.on('error', (err) => {
-  console.error(`\n[Connection Error] ${err.message}`);
+  console.error(`\n[Connection Error] ${err.message || err.code || err}`);
   process.exit(1);
 });
 
