@@ -70,7 +70,10 @@ function withTimeout(promise, ms) {
 const systemPrompt = [
   'You are an AI playing a text-based MUD (Multi-User Dungeon). Your task is to interact with the game world by sending commands.',
   '',
-  'You will receive the current game state as it appears on your screen. Based on what you see, decide what to do next.',
+  'You will receive game state updates in sections:',
+  '- [Events while you were thinking]: Things that happened while your API request was in flight. You did not see these before.',
+  '- [World state after your last command]: The result of your previous action and current room state.',
+  'Pay attention to what happened while you were thinking so you can react appropriately.',
   '',
   'You MUST respond with ONLY valid JSON. No markdown, no code fences, no extra text. Your entire response must be parseable as JSON in exactly this format:',
   '{\n  "Message": "the exact command to send or quoted speech",\n  "WaitTime": 5.0,\n  "Reasoning": "Brief explanation of your thought process"\n}',
@@ -132,6 +135,7 @@ async function callAI(userInput) {
 let client;
 let mudBuffer = '';
 let pendingOutput = '';
+let lastCommand = '';
 let aiBusy = false;
 let waitingForAI = false;
 
@@ -140,16 +144,20 @@ async function aiLoop() {
   aiBusy = true;
 
   try {
-    if (pendingOutput) {
-      mudBuffer += pendingOutput;
-      pendingOutput = '';
+    const parts = [];
+    if (pendingOutput.trim()) {
+      parts.push('[Events while you were thinking:]\n' + pendingOutput.trim());
     }
-
-    const input = mudBuffer.trim() || '[No new output]';
+    if (mudBuffer.trim()) {
+      parts.push('[World state after your last command "' + lastCommand + '":]\n' + mudBuffer.trim());
+    }
+    const input = parts.join('\n\n') || '[No new output]';
+    const missedCount = pendingOutput.trim() ? pendingOutput.trim().split('\n').length : 0;
     mudBuffer = '';
+    pendingOutput = '';
 
     waitingForAI = true;
-    console.log(`\n[AI Request] sending ${input.split('\n').length} line(s) to agent...`);
+    console.log(`\n[AI Request] sending ${input.split('\n').length} line(s) to agent${missedCount > 0 ? ' (' + missedCount + ' missed while thinking)' : ''}...`);
 
     let parsed;
     const t0 = Date.now();
@@ -175,6 +183,7 @@ async function aiLoop() {
     console.log(`>>> ${msg}  (wait ${wait}s)`);
 
     if (msg) {
+      lastCommand = msg;
       client.write(msg + '\n');
     }
 
