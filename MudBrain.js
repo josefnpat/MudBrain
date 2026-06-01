@@ -103,52 +103,72 @@ function trimHistory() {
   if (system) messages.unshift(system);
 }
 
+function tryParseJSON(text) {
+  try {
+    return JSON.parse(text);
+  } catch {}
+  const jsonMatch = text.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      return JSON.parse(jsonMatch[0]);
+    } catch {}
+  }
+  return null;
+}
+
 async function callAI(userInput) {
+  const turnStart = messages.length;
   messages.push({ role: 'user', content: userInput });
 
   try {
-    const response = await withTimeout(
-      fetch(`${config.ApiBaseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${config.ApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: config.Model,
-          messages,
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await withTimeout(
+        fetch(`${config.ApiBaseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${config.ApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ model: config.Model, messages }),
         }),
-      }),
-      120000,
-    );
+        120000,
+      );
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(`API error ${response.status}: ${errText}`);
-    }
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`API error ${response.status}: ${errText}`);
+      }
 
-    const data = await response.json();
-    const text = stripMarkdown(data.choices[0].message.content);
-    messages.push({ role: 'assistant', content: text });
-    trimHistory();
+      const data = await response.json();
+      const text = stripMarkdown(data.choices[0].message.content);
+      messages.push({ role: 'assistant', content: text });
 
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        parsed = JSON.parse(jsonMatch[0]);
-      } else {
-        throw new Error('No JSON found in AI response');
+      const parsed = tryParseJSON(text);
+      if (parsed) {
+        trimHistory();
+        return parsed;
+      }
+
+      if (attempt === 0) {
+        messages.push({
+          role: 'user',
+          content: [
+            '[Format Error]',
+            'Your response could not be parsed as valid JSON.',
+            'Received: ' + text.slice(0, 200),
+            '',
+            'Respond with ONLY valid JSON in this exact format:',
+            '{"Message": "...", "WaitTime": 5.0, "Reasoning": "..."}',
+            '',
+            'Fix the format and respond again with ONLY valid JSON. No markdown, no code fences, no extra text.',
+          ].join('\n'),
+        });
       }
     }
 
-    return parsed;
+    throw new Error('No JSON found in AI response');
   } catch (err) {
-    if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
-      messages.pop();
-    }
+    messages.splice(turnStart);
     throw err;
   }
 }
