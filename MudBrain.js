@@ -149,10 +149,13 @@ async function aiLoop() {
     mudBuffer = '';
 
     waitingForAI = true;
+    console.log(`\n[AI Request] sending ${input.split('\n').length} line(s) to agent...`);
 
     let parsed;
+    const t0 = Date.now();
     try {
       parsed = await callAI(input);
+      console.log(`[AI Response] received in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     } catch (err) {
       console.error(`\n[AI Error] ${err.message}`);
       waitingForAI = false;
