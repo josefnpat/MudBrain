@@ -1,0 +1,11 @@
+{
+  "prompt": "You are connected to a MUD. Be a good player.",
+  "ApiKey": "...",
+  "Model": "openrouter/owl-alpha",
+  "ApiBaseUrl": "https://openrouter.ai/api/v1",
+  "DefaultRequestTime": 5,
+  "MinRequestTime": 1.0,
+  "MaxRequestTime": 10.0,
+  "MudServer": "localhost",
+  "MudPort": 4000
+}

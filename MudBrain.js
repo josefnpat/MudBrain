@@ -1,0 +1,220 @@
+import net from 'net';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function loadConfig() {
+  const paths = [
+    path.join(__dirname, 'config.json'),
+    path.join(__dirname, 'config.default.json'),
+  ];
+  for (const p of paths) {
+    try {
+      return JSON.parse(fs.readFileSync(p, 'utf-8'));
+    } catch {}
+  }
+  console.error('Missing config.json (copy config.default.json to config.json and configure)');
+  process.exit(1);
+}
+
+const config = loadConfig();
+
+if (!config.ApiKey || config.ApiKey === '...') {
+  console.error('Set ApiKey in config.json');
+  process.exit(1);
+}
+
+const IAC = 0xFF;
+const WILL = 0xFB;
+const WONT = 0xFC;
+const DO = 0xFD;
+const DONT = 0xFE;
+const SB = 0xFA;
+const SE = 0xF0;
+
+function stripTelnet(buf) {
+  const out = [];
+  let i = 0;
+  while (i < buf.length) {
+    if (buf[i] === IAC) {
+      if (i + 1 >= buf.length) break;
+      const cmd = buf[i + 1];
+      if (cmd === SB) {
+        const end = buf.indexOf(IAC, i + 2);
+        if (end === -1 || buf[end + 1] !== SE) break;
+        i = end + 2;
+      } else {
+        i += cmd === WILL || cmd === WONT || cmd === DO || cmd === DONT ? 3 : 2;
+      }
+    } else {
+      out.push(buf[i]);
+      i++;
+    }
+  }
+  return Buffer.from(out);
+}
+
+function stripMarkdown(text) {
+  return text.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, '$1').replace(/`([^`]+)`/g, '$1').trim();
+}
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('AI request timed out')), ms)),
+  ]);
+}
+
+const systemPrompt = [
+  'You are an AI playing a text-based MUD (Multi-User Dungeon). Your task is to interact with the game world by sending commands.',
+  '',
+  'You will receive the current game state as it appears on your screen. Based on what you see, decide what to do next.',
+  '',
+  'You MUST respond with ONLY valid JSON. No markdown, no code fences, no extra text. Your entire response must be parseable as JSON in exactly this format:',
+  '{\n  "Message": "the exact command to send or quoted speech",\n  "WaitTime": 5.0,\n  "Reasoning": "Brief explanation of your thought process"\n}',
+  '',
+  'Rules:',
+  '- Message: The exact command or text to send. To speak use: say Hello there',
+  '- WaitTime: Seconds to wait before your next action (between ' + config.MinRequestTime + ' and ' + config.MaxRequestTime + ')',
+  '- Reasoning: A short note explaining your reasoning (visible to the developer)',
+  '',
+  config.prompt,
+].join('\n');
+
+const messages = [
+  { role: 'system', content: systemPrompt },
+];
+
+async function callAI(userInput) {
+  messages.push({ role: 'user', content: userInput });
+
+  const response = await withTimeout(
+    fetch(`${config.ApiBaseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${config.ApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: config.Model,
+        messages,
+      }),
+    }),
+    30000,
+  );
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`API error ${response.status}: ${errText}`);
+  }
+
+  const data = await response.json();
+  const text = stripMarkdown(data.choices[0].message.content);
+  messages.push({ role: 'assistant', content: text });
+
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      parsed = JSON.parse(jsonMatch[0]);
+    } else {
+      throw new Error('No JSON found in AI response');
+    }
+  }
+
+  return parsed;
+}
+
+let client;
+let mudBuffer = '';
+let pendingOutput = '';
+let aiBusy = false;
+let waitingForAI = false;
+
+async function aiLoop() {
+  if (aiBusy) return;
+  aiBusy = true;
+
+  try {
+    if (pendingOutput) {
+      mudBuffer += pendingOutput;
+      pendingOutput = '';
+    }
+
+    const input = mudBuffer.trim() || '[No new output]';
+    mudBuffer = '';
+
+    waitingForAI = true;
+
+    let parsed;
+    try {
+      parsed = await callAI(input);
+    } catch (err) {
+      console.error(`\n[AI Error] ${err.message}`);
+      waitingForAI = false;
+      aiBusy = false;
+      setTimeout(aiLoop, config.DefaultRequestTime * 1000);
+      return;
+    }
+
+    waitingForAI = false;
+
+    const msg = (parsed.Message || 'look').trim();
+    const reason = parsed.Reasoning || '';
+    let wait = parsed.WaitTime !== undefined ? parsed.WaitTime : config.DefaultRequestTime;
+    wait = Math.max(config.MinRequestTime, Math.min(config.MaxRequestTime, wait));
+
+    console.log(`\n--- [AI] ${reason} ---`);
+    console.log(`>>> ${msg}  (wait ${wait}s)`);
+
+    if (msg) {
+      client.write(msg + '\n');
+    }
+
+    aiBusy = false;
+    setTimeout(aiLoop, wait * 1000);
+  } catch (err) {
+    console.error(`\n[Loop Error] ${err.message}`);
+    aiBusy = false;
+    waitingForAI = false;
+    setTimeout(aiLoop, config.DefaultRequestTime * 1000);
+  }
+}
+
+console.log(`Connecting to ${config.MudServer}:${config.MudPort}...`);
+client = net.createConnection({ host: config.MudServer, port: config.MudPort }, () => {
+  console.log('Connected.\n');
+  setTimeout(aiLoop, 2000);
+});
+
+client.on('data', (raw) => {
+  const clean = stripTelnet(raw);
+  const text = clean.toString('utf-8');
+  process.stdout.write(text);
+
+  if (waitingForAI) {
+    pendingOutput += text;
+  } else {
+    mudBuffer += text;
+  }
+});
+
+client.on('close', () => {
+  console.log('\n[Disconnected]');
+  process.exit(0);
+});
+
+client.on('error', (err) => {
+  console.error(`\n[Connection Error] ${err.message}`);
+  process.exit(1);
+});
+
+process.on('SIGINT', () => {
+  console.log('\nShutting down...');
+  if (client) client.end();
+  process.exit(0);
+});
